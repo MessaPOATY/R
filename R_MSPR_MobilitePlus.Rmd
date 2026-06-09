@@ -1,0 +1,250 @@
+---
+title: "MSPR R - MobilitéPlus : prédiction de la consommation de carburant"
+author: "Messa POATY"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+set.seed(42)
+```
+
+# Contexte
+
+MobilitéPlus souhaite comprendre les facteurs qui influencent la consommation de carburant des véhicules de sa flotte. L'objectif est de prédire la consommation des prochains modèles à acheter.
+
+Dans `mtcars`, la variable cible est `mpg` : miles per gallon. Plus `mpg` est élevé, moins la voiture consomme.
+
+# Préparation des données
+
+```{r packages}
+library(tidyverse)
+library(janitor)
+library(skimr)
+library(corrplot)
+library(plotly)
+library(broom)
+```
+
+```{r import}
+vehicules <- read_csv("data/mtcars_enrichi.csv") |> clean_names()
+
+glimpse(vehicules)
+```
+
+```{r nettoyage}
+vehicules_clean <- vehicules |>
+  distinct() |>
+  mutate(
+    cyl = factor(cyl),
+    vs = factor(vs, labels = c("Moteur en V", "Moteur droit")),
+    am = factor(am, labels = c("Automatique", "Manuelle")),
+    gear = factor(gear),
+    carb = factor(carb),
+    categorie_conso = case_when(
+      mpg >= 25 ~ "Faible consommation",
+      mpg >= 18 ~ "Consommation moyenne",
+      TRUE ~ "Forte consommation"
+    )
+  ) |>
+  drop_na()
+
+skim(vehicules_clean)
+```
+
+```{r controle-qualite}
+tibble(
+  lignes = nrow(vehicules_clean),
+  colonnes = ncol(vehicules_clean),
+  doublons = nrow(vehicules) - nrow(distinct(vehicules)),
+  valeurs_manquantes = sum(is.na(vehicules_clean))
+)
+```
+
+# Analyse exploratoire visuelle
+
+```{r graphique-1}
+ggplot(vehicules_clean, aes(x = wt, y = mpg)) +
+  geom_point(aes(color = cyl), size = 3) +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(
+    title = "Relation entre le poids du véhicule et la consommation",
+    subtitle = "Plus le poids augmente, plus mpg baisse",
+    x = "Poids du véhicule (1000 lbs)",
+    y = "Miles per gallon (mpg)",
+    color = "Cylindres"
+  ) +
+  theme_minimal()
+```
+
+```{r graphique-2}
+ggplot(vehicules_clean, aes(x = cyl, y = mpg, fill = cyl)) +
+  geom_boxplot() +
+  labs(
+    title = "Consommation selon le nombre de cylindres",
+    x = "Nombre de cylindres",
+    y = "Miles per gallon (mpg)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r graphique-3}
+ggplot(vehicules_clean, aes(x = am, y = mpg, fill = am)) +
+  geom_col(stat = "summary", fun = mean) +
+  labs(
+    title = "Consommation moyenne selon le type de transmission",
+    x = "Transmission",
+    y = "mpg moyen"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+```{r plotly-interactif}
+g <- ggplot(vehicules_clean, aes(x = hp, y = mpg, text = modele)) +
+  geom_point(aes(color = am, size = wt)) +
+  labs(
+    title = "Graphique interactif : puissance, poids et consommation",
+    x = "Puissance (hp)",
+    y = "Miles per gallon (mpg)",
+    color = "Transmission",
+    size = "Poids"
+  ) +
+  theme_minimal()
+
+ggplotly(g, tooltip = c("text", "x", "y", "color", "size"))
+```
+
+```{r correlation}
+vars_num <- vehicules_clean |>
+  select(mpg, disp, hp, drat, wt, qsec) |>
+  cor()
+
+corrplot(vars_num, method = "color", type = "upper", addCoef.col = "black", tl.cex = 0.8)
+```
+
+# Statistiques inférentielles
+
+## Test d'hypothèse
+
+Question : la consommation moyenne est-elle différente entre les véhicules automatiques et manuels ?
+
+- H0 : il n'y a pas de différence de moyenne de `mpg` entre les deux groupes.
+- H1 : il existe une différence de moyenne.
+
+```{r test-t}
+test_transmission <- t.test(mpg ~ am, data = vehicules_clean)
+test_transmission
+```
+
+Interprétation : si la p-value est inférieure à 0,05, on rejette H0. Cela signifie que le type de transmission est lié à une différence significative de consommation moyenne.
+
+## Régression linéaire multiple
+
+On cherche à prédire `mpg` avec les variables suivantes :
+
+- `wt` : poids du véhicule ;
+- `hp` : puissance ;
+- `cyl` : nombre de cylindres ;
+- `am` : type de transmission.
+
+Ces variables sont choisies car elles ont un sens métier : un véhicule lourd, puissant et avec beaucoup de cylindres consomme généralement plus.
+
+```{r modele-complet}
+modele_complet <- lm(mpg ~ wt + hp + cyl + am, data = vehicules_clean)
+summary(modele_complet)
+```
+
+```{r coefficients}
+tidy(modele_complet)
+```
+
+```{r performance}
+perf_complet <- glance(modele_complet) |>
+  select(r.squared, adj.r.squared, sigma, AIC, BIC)
+perf_complet
+```
+
+```{r rmse}
+predictions <- augment(modele_complet)
+rmse <- sqrt(mean(predictions$.resid^2))
+rmse
+```
+
+## Diagnostic du modèle
+
+```{r residus}
+augment(modele_complet) |>
+  ggplot(aes(x = .fitted, y = .resid)) +
+  geom_point() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(se = FALSE) +
+  labs(
+    title = "Diagnostic : résidus vs valeurs prédites",
+    x = "Valeurs prédites",
+    y = "Résidus"
+  ) +
+  theme_minimal()
+```
+
+```{r qqplot}
+augment(modele_complet) |>
+  ggplot(aes(sample = .std.resid)) +
+  stat_qq() +
+  stat_qq_line() +
+  labs(title = "Normalité des résidus") +
+  theme_minimal()
+```
+
+# Comparaison avec un modèle alternatif
+
+Le modèle alternatif utilise seulement le poids `wt`, car c'est souvent le facteur le plus lié à la consommation.
+
+```{r modele-alternatif}
+modele_poids <- lm(mpg ~ wt, data = vehicules_clean)
+
+comparaison <- bind_rows(
+  glance(modele_complet) |> mutate(modele = "Complet : wt + hp + cyl + am"),
+  glance(modele_poids) |> mutate(modele = "Simple : wt")
+) |>
+  select(modele, r.squared, adj.r.squared, sigma, AIC, BIC)
+
+comparaison
+```
+
+```{r anova-comparaison}
+anova(modele_poids, modele_complet)
+```
+
+Interprétation : le meilleur modèle est celui qui garde une bonne performance avec un AIC/BIC plus faible. Si le modèle complet améliore peu la performance, le modèle simple peut être préféré car il est plus facile à expliquer.
+
+# Conclusion business
+
+D'après l'analyse, les facteurs les plus importants pour expliquer la consommation sont surtout le poids, la puissance et le nombre de cylindres.
+
+Recommandations pour MobilitéPlus :
+
+1. Prioriser les véhicules plus légers, car le poids est fortement lié à la baisse de `mpg`.
+2. Éviter les modèles très puissants si l'objectif principal est de réduire la consommation.
+3. Comparer les véhicules 4, 6 et 8 cylindres avant achat : les véhicules avec moins de cylindres ont généralement une meilleure efficacité.
+4. Utiliser le modèle pour estimer rapidement la consommation d'un futur véhicule avant achat.
+5. Collecter plus de données récentes, car `mtcars` est un petit dataset historique.
+
+Limites :
+
+- Le dataset contient seulement 32 voitures.
+- Les données sont anciennes.
+- Des variables importantes manquent : prix, année, type de carburant, émissions CO2, usage urbain/autoroute.
+
+Pistes d'amélioration :
+
+- Utiliser un dataset open data récent sur les véhicules.
+- Ajouter une validation croisée.
+- Tester des modèles plus avancés comme Random Forest ou XGBoost.
